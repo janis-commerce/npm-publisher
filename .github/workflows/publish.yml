@@ -1,0 +1,145 @@
+name: Publish
+run-name: publish ${{ inputs.request-id }}
+
+# Central npm publisher. Only the DevOps GitHub App dispatches it, after a publisher approves the publish request
+# with their TOTP: it is the only identity with write access to this repository. DevOps finds the run of each
+# request by its run-name.
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: Package repository (janis-commerce/<name>)
+        required: true
+        type: string
+      sha:
+        description: Full commit SHA approved for publishing
+        required: true
+        type: string
+      package-name:
+        description: Expected package name
+        required: true
+        type: string
+      version:
+        description: Expected package version
+        required: true
+        type: string
+      request-id:
+        description: DevOps publish request id
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ inputs.package-name }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    # No id-token here: the package code runs in this job and must not be able to mint an OIDC token.
+    permissions:
+      contents: read
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+    steps:
+      - name: Validate inputs
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          SHA: ${{ inputs.sha }}
+          PACKAGE_NAME: ${{ inputs.package-name }}
+          VERSION: ${{ inputs.version }}
+          REQUEST_ID: ${{ inputs.request-id }}
+        run: |
+          [[ "$REQUEST_ID" =~ ^[0-9a-f]{24}$ ]] || { echo "::error::Invalid request id"; exit 1; }
+          [[ "$REPOSITORY" =~ ^janis-commerce/[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid repository"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid sha"; exit 1; }
+          [[ "$PACKAGE_NAME" =~ ^@janiscommerce/[a-z0-9._-]+$ ]] || { echo "::error::Invalid package name"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::Invalid version"; exit 1; }
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+
+      - name: Check package identity
+        env:
+          PACKAGE_NAME: ${{ inputs.package-name }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          node -e '
+            const { name, version } = require("./package.json");
+            if(name !== process.env.PACKAGE_NAME || version !== process.env.VERSION) {
+              console.error(`::error::package.json is ${name}@${version}, expected ${process.env.PACKAGE_NAME}@${process.env.VERSION}`);
+              process.exit(1);
+            }
+          '
+
+      - name: Install and test
+        run: |
+          npm install
+          npm test
+
+      - name: Pack
+        id: pack
+        run: |
+          TARBALL=$(npm pack --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s)[0].filename))')
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: ${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    # Only this job can mint the OIDC token npm trusts. It never runs package code: no checkout, no install,
+    # and the publish ignores lifecycle scripts.
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+
+      # npm >= 11.5.1 is required for trusted publishing (OIDC)
+      - name: Update npm
+        run: npm install -g npm@11
+
+      - name: Check tarball identity
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          PACKAGE_NAME: ${{ inputs.package-name }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          tar -xOzf "$TARBALL" package/package.json | node -e '
+            let s = "";
+            process.stdin.on("data", d => s += d).on("end", () => {
+              const { name, version } = JSON.parse(s);
+              if(name !== process.env.PACKAGE_NAME || version !== process.env.VERSION) {
+                console.error(`::error::tarball is ${name}@${version}, expected ${process.env.PACKAGE_NAME}@${process.env.VERSION}`);
+                process.exit(1);
+              }
+            });
+          '
+
+      # No provenance: it requires package.json repository.url to match this repository, and it points to the
+      # package repository.
+      - name: Publish
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+        run: npm publish "./$TARBALL" --ignore-scripts --access public --provenance=false
