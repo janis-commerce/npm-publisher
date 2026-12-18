@@ -139,7 +139,18 @@ jobs:
 
       # No provenance: it requires package.json repository.url to match this repository, and it points to the
       # package repository.
+      # A prerelease goes to its own dist-tag, so it never becomes latest: alpha, rc, or beta for any other suffix
       - name: Publish
         env:
           TARBALL: ${{ needs.build.outputs.tarball }}
-        run: npm publish "./$TARBALL" --ignore-scripts --access public --provenance=false
+          VERSION: ${{ inputs.version }}
+        run: |
+          DIST_TAG=latest
+          if [[ "$VERSION" == *-* ]]; then
+            case "$VERSION" in
+              *-alpha*) DIST_TAG=alpha ;;
+              *-rc*) DIST_TAG=rc ;;
+              *) DIST_TAG=beta ;;
+            esac
+          fi
+          npm publish "./$TARBALL" --ignore-scripts --access public --provenance=false --tag "$DIST_TAG"
